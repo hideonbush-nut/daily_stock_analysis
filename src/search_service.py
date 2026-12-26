@@ -6,7 +6,7 @@ A股自选股智能分析系统 - 搜索服务模块
 
 职责：
 1. 提供统一的新闻搜索接口
-2. 支持 Bocha、Tavily、Brave、SerpAPI、SearXNG 多种搜索引擎
+2. 支持 Keenable、Bocha、Tavily、Brave、SerpAPI、SearXNG 多种搜索引擎
 3. 多 Key 负载均衡和故障转移
 4. 搜索结果缓存和格式化
 """
@@ -416,6 +416,125 @@ class BaseSearchProvider(ABC):
             SearchResponse 对象
         """
         return self._execute_search(query, max_results=max_results, days=days)
+
+
+class KeenableSearchProvider(BaseSearchProvider):
+    """
+    Keenable 搜索引擎
+
+    特点：
+    - 免费额度每月 100,000 次（搜索与抓页共用），超额无余额时返回 402 不扣费
+    - 中文财经搜索质量较好
+    - 鉴权：X-API-Key 请求头；POST /v1/search，body {"query", "max_results"}
+    - 返回 results[]，含 title / url / snippet / 日期
+
+    文档：https://api.keenable.ai
+    """
+
+    API_ENDPOINT = "https://api.keenable.ai/v1/search"
+
+    def __init__(self, api_keys: List[str]):
+        super().__init__(api_keys, "Keenable")
+
+    def _do_search(
+        self,
+        query: str,
+        api_key: str,
+        max_results: int,
+        days: int = 7,
+    ) -> SearchResponse:
+        """执行 Keenable 搜索（接口无时间范围参数，days 仅作兼容保留）"""
+        try:
+            response = requests.post(
+                self.API_ENDPOINT,
+                headers={
+                    'X-API-Key': api_key,
+                    'Content-Type': 'application/json',
+                    'Accept': 'application/json',
+                },
+                json={
+                    "query": query,
+                    "max_results": max(1, min(max_results, 50)),
+                },
+                timeout=15,
+                allow_redirects=False,
+            )
+
+            if response.status_code != 200:
+                if response.status_code == 402:
+                    error_msg = "Keenable 免费额度与预付余额均已用尽 (HTTP 402)"
+                elif response.status_code in (401, 403):
+                    error_msg = f"Keenable API Key 无效或未授权 (HTTP {response.status_code})"
+                else:
+                    error_msg = f"Keenable 搜索失败 (HTTP {response.status_code})"
+                logger.warning(f"[Keenable] {error_msg}")
+                return SearchResponse(
+                    query=query,
+                    results=[],
+                    provider=self.name,
+                    success=False,
+                    error_message=error_msg
+                )
+
+            try:
+                data = response.json()
+            except ValueError as e:
+                error_msg = f"响应JSON解析失败: {str(e)}"
+                logger.error(f"[Keenable] {error_msg}")
+                return SearchResponse(
+                    query=query,
+                    results=[],
+                    provider=self.name,
+                    success=False,
+                    error_message=error_msg
+                )
+
+            results = []
+            for item in (data.get('results') or [])[:max_results]:
+                if not isinstance(item, dict):
+                    continue
+                url = item.get('url', '') or ''
+                published_date = (
+                    item.get('published_date')
+                    or item.get('publishedDate')
+                    or item.get('date')
+                    or item.get('published_at')
+                )
+                results.append(SearchResult(
+                    title=item.get('title', '') or '',
+                    snippet=(item.get('snippet') or item.get('content') or '')[:500],
+                    url=url,
+                    source=self._extract_domain(url),
+                    published_date=published_date,
+                ))
+
+            logger.info(f"[Keenable] 搜索完成，query='{query}', 返回 {len(results)} 条结果")
+            return SearchResponse(
+                query=query,
+                results=results,
+                provider=self.name,
+                success=True,
+            )
+
+        except Exception as e:
+            logger.error(f"[Keenable] 搜索 '{query}' 失败: {e}")
+            return SearchResponse(
+                query=query,
+                results=[],
+                provider=self.name,
+                success=False,
+                error_message=str(e)
+            )
+
+    @staticmethod
+    def _extract_domain(url: str) -> str:
+        """从 URL 提取域名作为来源"""
+        try:
+            parsed = urlparse(url)
+            domain = parsed.netloc.replace('www.', '')
+            return domain or '未知来源'
+        except Exception:
+            return '未知来源'
 
 
 class TavilySearchProvider(BaseSearchProvider):
@@ -2403,6 +2522,7 @@ class SearchService:
 
     def __init__(
         self,
+        keenable_keys: Optional[List[str]] = None,
         bocha_keys: Optional[List[str]] = None,
         tavily_keys: Optional[List[str]] = None,
         anspire_keys: Optional[List[str]] = None,
@@ -2419,6 +2539,7 @@ class SearchService:
         初始化搜索服务
 
         Args:
+            keenable_keys: Keenable API Key 列表（最后兜底，免费额度最大）
             bocha_keys: 博查搜索 API Key 列表
             tavily_keys: Tavily API Key 列表
             anspire_keys: Anspire Search API Key 列表
@@ -2431,6 +2552,7 @@ class SearchService:
             news_strategy_profile: 新闻窗口策略档位（ultra_short/short/medium/long）
         """
         self._constructor_kwargs: Dict[str, Any] = {
+            "keenable_keys": list(keenable_keys or []),
             "bocha_keys": list(bocha_keys or []),
             "tavily_keys": list(tavily_keys or []),
             "anspire_keys": list(anspire_keys or []),
@@ -2505,6 +2627,11 @@ class SearchService:
             self._providers.insert(0, AnspireSearchProvider(anspire_keys))
             logger.info(f"已配置 Anspire Search 搜索，共 {len(anspire_keys)} 个 API Key")
             
+        # 8. Keenable 最后兜底（免费额度每月 10 万次；主人要求不抢现有渠道顺序）
+        if keenable_keys:
+            self._providers.append(KeenableSearchProvider(keenable_keys))
+            logger.info(f"已配置 Keenable 搜索，共 {len(keenable_keys)} 个 API Key")
+
         if not self._providers:
             logger.warning("未配置任何搜索能力，新闻搜索功能将不可用")
 
@@ -4916,6 +5043,7 @@ def get_search_service() -> SearchService:
                 config = get_config()
                 
                 _search_service = SearchService(
+                    keenable_keys=getattr(config, "keenable_api_keys", []),
                     bocha_keys=config.bocha_api_keys,
                     tavily_keys=config.tavily_api_keys,
                     anspire_keys=config.anspire_api_keys,
