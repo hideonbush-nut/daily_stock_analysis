@@ -3519,6 +3519,8 @@ class StockAnalysisPipeline:
         
         # 使用线程池并发处理
         # 注意：max_workers 设置较低（默认3）以避免触发反爬
+        failed_codes = []
+        submit_kwargs_by_code = {}
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
             # 提交任务
             future_to_code = {}
@@ -3537,6 +3539,7 @@ class StockAnalysisPipeline:
                 }
                 if target is not None:
                     submit_kwargs["analysis_target"] = target
+                submit_kwargs_by_code[code] = submit_kwargs
                 future = executor.submit(
                     self.process_single_stock,
                     code,
@@ -3557,11 +3560,13 @@ class StockAnalysisPipeline:
                                 report_type=report_type,
                                 fallback_code=code,
                             )
-                    elif result and not result.success:
-                        logger.warning(
-                            f"[{code}] 分析结果标记为失败，不计入汇总: "
-                            f"{result.error_message or '未知原因'}"
-                        )
+                    elif not dry_run:
+                        failed_codes.append(code)
+                        if result and not result.success:
+                            logger.warning(
+                                f"[{code}] 分析结果标记为失败，不计入汇总: "
+                                f"{result.error_message or '未知原因'}"
+                            )
 
                     # Issue #128: 分析间隔 - 在个股分析和大盘分析之间添加延迟
                     if idx < len(stock_codes) - 1 and analysis_delay > 0:
@@ -3574,6 +3579,47 @@ class StockAnalysisPipeline:
 
                 except Exception as e:
                     logger.error(f"[{code}] 任务执行失败: {e}")
+                    if not dry_run:
+                        failed_codes.append(code)
+
+        # 失败自动重试：LLM 偶发空响应/无效 JSON 不应让标的静默缺席，
+        # 串行重试最多 2 轮，仍失败才如实留在缺席名单里。
+        for retry_round in range(1, 3):
+            if not failed_codes:
+                break
+            logger.warning(
+                "第 %d 轮重试失败标的: %s", retry_round, ", ".join(failed_codes)
+            )
+            still_failed = []
+            for code in failed_codes:
+                time.sleep(10 * retry_round)
+                retry_kwargs = dict(submit_kwargs_by_code.get(code, {}))
+                retry_kwargs["analysis_query_id"] = uuid.uuid4().hex
+                try:
+                    result = self.process_single_stock(code, **retry_kwargs)
+                except Exception as e:
+                    logger.error(f"[{code}] 重试任务执行失败: {e}")
+                    result = None
+                if result and result.success:
+                    results.append(result)
+                    logger.info(f"[{code}] 第 {retry_round} 轮重试成功")
+                    if single_stock_notify and send_notification and not dry_run:
+                        self._send_single_stock_notification(
+                            result,
+                            report_type=report_type,
+                            fallback_code=code,
+                        )
+                else:
+                    still_failed.append(code)
+                    logger.warning(
+                        f"[{code}] 第 {retry_round} 轮重试仍失败: "
+                        f"{(result.error_message if result else None) or '未知原因'}"
+                    )
+            failed_codes = still_failed
+        if failed_codes:
+            logger.error(
+                "重试后仍失败、不计入汇总: %s", ", ".join(failed_codes)
+            )
         
         # 统计
         elapsed_time = time.time() - start_time
