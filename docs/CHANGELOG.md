@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 <!-- 新条目格式：- [类型] 描述（类型取值：新功能/改进/修复/文档/测试/chore）-->
 <!-- 每条独立一行追加到本段末尾，无需分类标题，合并时冲突最小 -->
 - [新功能] 新增 Keenable 搜索渠道（`KEENABLE_API_KEYS`，逗号分隔多 Key）：配置后排在 Bocha/Tavily/SerpAPI 等现有渠道之后作最后兜底，未配置时自动跳过、不影响现有行为；每日分析工作流同步映射同名 Secret。
+- [修复] Keenable 兜底真正接通：pipeline 与大盘复盘构造 SearchService 时补传 `keenable_keys`（此前漏传、从未被调用）；多维度情报搜索单引擎失败/零命中时直达 Keenable 兜底（不参与轮换）；全部渠道无结果时报告明示「新闻面不可用…不等于没有新闻」，不再只写 0 条。
 
 ## [3.33.0] - 2026-10-15
 

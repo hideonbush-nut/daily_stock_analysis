@@ -21,11 +21,13 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 from src.notification import NotificationService
 
 
-ZERO_HIT_DISCLOSURE = "⚠️ 本次未获取到可用的新闻面数据，以下结论未纳入新闻维度证据。"
+ZERO_HIT_DISCLOSURE = "⚠️ 新闻面不可用：本次未获取到可用的新闻面数据（搜索渠道全部失败或零命中，不等于没有新闻），以下结论未纳入新闻维度证据。"
 NO_CHANNEL_DISCLOSURE = "⚠️ 未配置搜索渠道，本次分析未纳入新闻面证据。"
 EN_ZERO_HIT_DISCLOSURE = (
-    "⚠️ No news data could be retrieved for this run; "
-    "the conclusions below do not incorporate news-based evidence."
+    "⚠️ News unavailable: no news data could be retrieved for this run "
+    "(all search channels failed or returned zero hits; this does not mean "
+    "there is no news); the conclusions below do not incorporate "
+    "news-based evidence."
 )
 EN_NO_CHANNEL_DISCLOSURE = (
     "⚠️ No news search channel is configured; "

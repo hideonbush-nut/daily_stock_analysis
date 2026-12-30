@@ -4495,8 +4495,8 @@ class SearchService:
                 continue
             
             response = provider.search(query, max_results=5)
-            
-            if response.success:
+
+            if response.success and response.results:
                 self._put_cache(cache_key, response)
                 return response
         
@@ -4667,99 +4667,135 @@ class SearchService:
             provider_max_results,
         )
         
-        # 轮流使用不同的搜索引擎
+        # 轮流使用不同的搜索引擎分摊额度；但单个引擎失败/零命中（额度用尽时
+        # SerpAPI 等会 success 且返回 0 条）绝不能让该维度直接空白：失败后
+        # 直达 Keenable 兜底，Keenable 永远排最后、不参与轮换抢顺序。
+        # 2026-12-30 日报新闻面全盲即因每维度只试一个引擎且 Keenable 未传入。
         provider_index = 0
-        
+
         for dim in search_dimensions:
             if search_count >= max_searches:
                 break
-            
-            # 选择搜索引擎（轮流使用）
+
             available_providers = [p for p in self._providers if p.is_available]
             if not available_providers:
                 break
-            
-            provider = available_providers[provider_index % len(available_providers)]
+
+            rotation_pool = [
+                p for p in available_providers
+                if not isinstance(p, KeenableSearchProvider)
+            ] or available_providers
+            primary = rotation_pool[provider_index % len(rotation_pool)]
             provider_index += 1
-            
+            # 兜底直达 Keenable（免费额度大），不连环重试其余有限额度引擎
+            # 烧配额；未配置 Keenable 时才依次试其余引擎。
+            keenable = [
+                p for p in available_providers
+                if isinstance(p, KeenableSearchProvider) and p is not primary
+            ]
+            attempt_order = [primary] + (
+                keenable
+                or [p for p in available_providers if p is not primary]
+            )
+
             request_days = (
                 self.ANALYTICAL_INTEL_LOOKBACK_DAYS
                 if dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS
                 else search_days
             )
 
-            logger.info(
-                "[情报搜索] %s: 使用 %s，请求窗口: 近%s天",
-                dim['desc'],
-                provider.name,
-                request_days,
-            )
+            filtered_response = None
+            for attempt_no, provider in enumerate(attempt_order):
+                logger.info(
+                    "[情报搜索] %s: 使用 %s%s，请求窗口: 近%s天",
+                    dim['desc'],
+                    provider.name,
+                    "" if attempt_no == 0 else "（兜底重试）",
+                    request_days,
+                )
+                if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
+                    response = provider.search(
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=request_days,
+                        topic=dim['tavily_topic'],
+                    )
+                else:
+                    response = provider.search(
+                        dim['query'],
+                        max_results=provider_max_results,
+                        days=request_days,
+                    )
+                if dim['strict_freshness']:
+                    candidate = self._filter_news_response(
+                        response,
+                        search_days=search_days,
+                        max_results=provider_max_results,
+                        log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                    )
+                elif dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS:
+                    candidate = self._filter_news_response(
+                        response,
+                        search_days=self.ANALYTICAL_INTEL_LOOKBACK_DAYS,
+                        max_results=provider_max_results,
+                        keep_unknown=True,
+                        log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
+                    )
+                else:
+                    candidate = self._normalize_and_limit_response(
+                        response,
+                        max_results=provider_max_results,
+                    )
+                candidate = self._rank_news_response(
+                    candidate,
+                    stock_code=stock_code,
+                    stock_name=stock_name,
+                    prefer_chinese=self._should_prefer_chinese_news(stock_code, stock_name),
+                    max_results=provider_max_results,
+                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}:rank",
+                )
+                candidate = self._filter_ranked_news_for_context(
+                    candidate,
+                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
+                )
+                candidate = self._limit_search_response(
+                    candidate,
+                    max_results=target_per_dimension,
+                )
+                if response.success:
+                    logger.info(
+                        "[情报搜索] %s: %s 原始=%s条, 过滤后=%s条",
+                        dim['desc'],
+                        provider.name,
+                        len(response.results),
+                        len(candidate.results),
+                    )
+                else:
+                    logger.warning(
+                        "[情报搜索] %s: %s 搜索失败 - %s",
+                        dim['desc'], provider.name, response.error_message,
+                    )
+                # 保留第一个「成功但零命中」作为最终空结果的代表；后续全失败
+                # 时也不把 success 空结果降级成失败，披露层另有统一横幅。
+                if filtered_response is None or (
+                    candidate.success and not filtered_response.success
+                ):
+                    filtered_response = candidate
+                if candidate.success and candidate.results:
+                    filtered_response = candidate
+                    break
+                if attempt_no + 1 < len(attempt_order):
+                    logger.info(
+                        "[情报搜索] %s: %s 无可用结果，换下一个引擎兜底",
+                        dim['desc'], provider.name,
+                    )
 
-            if isinstance(provider, TavilySearchProvider) and dim.get('tavily_topic'):
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=request_days,
-                    topic=dim['tavily_topic'],
-                )
-            else:
-                response = provider.search(
-                    dim['query'],
-                    max_results=provider_max_results,
-                    days=request_days,
-                )
-            if dim['strict_freshness']:
-                filtered_response = self._filter_news_response(
-                    response,
-                    search_days=search_days,
-                    max_results=provider_max_results,
-                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
-                )
-            elif dim['name'] in self.ANALYTICAL_INTEL_DIMENSIONS:
-                filtered_response = self._filter_news_response(
-                    response,
-                    search_days=self.ANALYTICAL_INTEL_LOOKBACK_DAYS,
-                    max_results=provider_max_results,
-                    keep_unknown=True,
-                    log_scope=f"{stock_code}:{provider.name}:{dim['name']}",
-                )
-            else:
-                filtered_response = self._normalize_and_limit_response(
-                    response,
-                    max_results=provider_max_results,
-                )
-            filtered_response = self._rank_news_response(
-                filtered_response,
-                stock_code=stock_code,
-                stock_name=stock_name,
-                prefer_chinese=self._should_prefer_chinese_news(stock_code, stock_name),
-                max_results=provider_max_results,
-                log_scope=f"{stock_code}:{provider.name}:{dim['name']}:rank",
-            )
-            filtered_response = self._filter_ranked_news_for_context(
-                filtered_response,
-                log_scope=f"{stock_code}:{provider.name}:{dim['name']}:admission",
-            )
-            filtered_response = self._limit_search_response(
-                filtered_response,
-                max_results=target_per_dimension,
-            )
             results[dim['name']] = filtered_response
             search_count += 1
-            
-            if response.success:
-                logger.info(
-                    "[情报搜索] %s: 原始=%s条, 过滤后=%s条",
-                    dim['desc'],
-                    len(response.results),
-                    len(filtered_response.results),
-                )
-            else:
-                logger.warning(f"[情报搜索] {dim['desc']}: 搜索失败 - {response.error_message}")
-            
+
             # 短暂延迟避免请求过快
             time.sleep(0.5)
-        
+
         return results
     
     def format_intel_report(self, intel_results: Dict[str, SearchResponse], stock_name: str) -> str:
@@ -4774,6 +4810,15 @@ class SearchService:
             格式化的情报报告文本
         """
         lines = [f"【{stock_name} 情报搜索结果】"]
+        if intel_results and not any(
+            resp is not None and resp.success and resp.results
+            for resp in intel_results.values()
+        ):
+            lines.append(
+                "⚠️ 新闻面不可用：本次搜索未获取到可用新闻"
+                "（搜索渠道全部失败或零命中），这不等于没有新闻；"
+                "以下结论未纳入新闻维度证据，不得表述为「新闻 0 条/无利空」。"
+            )
         
         # 维度展示顺序
         display_order = ['latest_news', 'announcements', 'market_analysis', 'risk_check', 'earnings', 'industry']

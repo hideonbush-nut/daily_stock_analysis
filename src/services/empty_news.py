@@ -28,10 +28,12 @@ _EN_NOT_CONFIGURED = (
     "⚠️ No news search channel is configured; "
     "this analysis does not incorporate news-based evidence."
 )
-_ZH_ZERO_RESULTS = "⚠️ 本次未获取到可用的新闻面数据，以下结论未纳入新闻维度证据。"
+_ZH_ZERO_RESULTS = "⚠️ 新闻面不可用：本次未获取到可用的新闻面数据（搜索渠道全部失败或零命中，不等于没有新闻），以下结论未纳入新闻维度证据。"
 _EN_ZERO_RESULTS = (
-    "⚠️ No news data could be retrieved for this run; "
-    "the conclusions below do not incorporate news-based evidence."
+    "⚠️ News unavailable: no news data could be retrieved for this run "
+    "(all search channels failed or returned zero hits; this does not mean "
+    "there is no news); the conclusions below do not incorporate "
+    "news-based evidence."
 )
 _KO_NOT_CONFIGURED = (
     "⚠️ 뉴스 검색 채널이 설정되지 않아 이번 분석에는 "
