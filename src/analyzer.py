@@ -110,6 +110,30 @@ from src.market_structure_prompt import format_market_structure_prompt_section
 logger = logging.getLogger(__name__)
 
 
+def build_model_attempts(
+    primary: Optional[str],
+    fallbacks: Optional[List[str]],
+    *,
+    primary_extra_attempts: int = 1,
+    fallback_max_models: int = 1,
+) -> List[str]:
+    """Order LLM attempts: primary first (with one same-model retry), then fallback.
+
+    A transient empty/invalid-JSON reply from the primary channel is common
+    enough that immediately switching to a paid fallback channel wastes money:
+    the same primary model usually succeeds on a second try. Fallbacks are
+    therefore capped at one model, tried only after the primary has had its
+    extra attempt. With no fallback configured the primary is tried once, so
+    single-channel setups keep their previous behaviour and cost.
+    """
+    models = [m for m in [primary] if m]
+    fallback_models = [m for m in (fallbacks or []) if m and m != primary]
+    if models and fallback_models:
+        models.extend([primary] * max(0, primary_extra_attempts))
+        models.extend(fallback_models[: max(0, fallback_max_models)])
+    return models
+
+
 def _localized_text(language: Any, *, en: str, zh: str, ko: str) -> str:
     """Pick a deterministic fallback string for the report language (zh/en/ko)."""
     normalized = normalize_report_language(language)
@@ -3641,8 +3665,12 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
         requested_temperature = generation_config.get('temperature', 0.7)
         requested_timeout = generation_config.get("timeout")
 
-        models_to_try = [config.litellm_model] + (config.litellm_fallback_models or [])
-        models_to_try = [m for m in models_to_try if m]
+        # Primary channel first with one same-model retry; the (paid) fallback
+        # channel is tried at most once and only after that. See
+        # build_model_attempts for why immediate channel switching is wasteful.
+        models_to_try = build_model_attempts(
+            config.litellm_model, config.litellm_fallback_models or []
+        )
 
         use_channel_router = self._has_channel_config(config)
 
@@ -4194,7 +4222,11 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                         current_prompt,
                         generation_config,
                         system_prompt=system_prompt,
-                        stream=True,
+                        # Non-streaming on purpose: when a stream returns empty
+                        # before the first chunk, the code retries the same
+                        # model non-streaming, i.e. two paid requests for one
+                        # attempt. Analysis only needs the final text.
+                        stream=False,
                         stream_progress_callback=stream_progress_callback,
                         response_validator=self._validate_json_response,
                         audit_context=legacy_audit_context,
